@@ -118,9 +118,12 @@ Preserve original wording and relationships exactly.
 2. PRESERVE DOCUMENT HIERARCHY & ACCURACY:
    - Preserve the original section order unless the document layout clearly indicates otherwise.
    - Maintain the precise relationships between job titles, employers, dates, and associated bullet points.
-   - CRITICAL FOR PROJECTS & EXPERIENCE:
+   - CRITICAL FOR PROJECTS, EXPERIENCE & EDUCATION:
+     * NEVER output placeholder strings like "Not specified", "Unknown", or "N/A" for institution, degree, company, or title.
+     * Education Heading & Subheading Orchestration: If an education/qualification entry has a university/school, put it in "institution" and the course/degree in "degree". If there is NO university (e.g., a professional exam or certification like "IPCC – (CA) GROUP (I)"), put the qualification/exam name in "institution" (so it appears as the bold heading) and leave "degree" as "". Always include at least 1 factual point in "points" (e.g., "Completed with First Class distinction" or "Cleared Group I examination" instead of a bare "Passed").
      * Separate Job Title / Project Title cleanly from Company / Organization.
-     * Clean Dates: Extract start_date and end_date without extraneous parentheses or brackets. For example: if the text says "(2021 – Present)", set "start_date": "2021", "end_date": "Present", "current": true. NEVER output "(present" or mixed tokens.
+     * Clean Full Date Ranges: Always extract BOTH start_date and end_date when a range is present (e.g. "Oct 1, 2007 to April 30 2009" -> "start_date": "2007-10", "end_date": "2009-04"). If the text says "(2021 – Present)" or "TO TILL DATE", set "start_date": "2021", "end_date": "Present", "current": true. NEVER drop start_date or output "(present".
+     * Consolidate Fragmented Bullets & Fix Obvious Typos: Fix clear spelling/OCR typos (e.g., "EXPRIENCES" -> "Experience", "fist Class" -> "First Class", "Filling" -> "Filing", "carrier" -> "career"). When an experience entry lists many 2–4 word fragmented lines, combine closely related duties into crisp, readable bullet points WITHOUT inventing any new facts, tools, or metrics.
      * Tech Stack Isolation: Extract technical keywords, libraries, tools, and languages used into the "tech_stack" array. NEVER dump the tech stack into the "summary" or prefix it inside bullet points if it is identifiable as a tech stack.
      * Project Links: Inspect detected URLs/URIs. If a link belongs to a project (e.g., GitHub repo, live demo, deployment URL), attach it directly to that project item's "links" array: [{"label": "Live Demo" | "GitHub" | "Link", "url": "https://..."}].
 

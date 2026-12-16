@@ -8,9 +8,9 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import ExportedResume, Resume, User
-from ..schemas import ExportPDFRequest, ExportImageRequest, ExportHTMLRequest, ExportDocxRequest, ExportedResumeOut
+from ..schemas import ExportPDFRequest, ExportImageRequest, ExportHTMLRequest, ExportedResumeOut
 from ..auth import get_current_user, get_user_from_token, security
-from ..export_service import generate_pdf_from_html, generate_image_from_html, generate_html_file, generate_docx_from_resume_data
+from ..export_service import generate_pdf_from_html, generate_image_from_html, generate_html_file
 from ..services.subscription import enforce_export_limit, increment_export_usage, require_export_quota
 
 router = APIRouter(prefix="/api/exports", tags=["Exports"])
@@ -182,45 +182,6 @@ async def export_html(
         target_job_title=target_job,
         target_company=target_comp,
         template_name=tmpl_name,
-    )
-    db.add(export_record)
-    db.commit()
-    db.refresh(export_record)
-
-    increment_export_usage(db, current_user)
-
-    return export_record
-
-
-@router.post("/docx", response_model=ExportedResumeOut, status_code=status.HTTP_201_CREATED)
-def export_docx(
-    payload: ExportDocxRequest,
-    current_user: User = Depends(require_export_quota),
-    db: Session = Depends(get_db)
-):
-    """
-    Generates a formatted Word (.docx) document from resume data, tracks it in the database,
-    and returns metadata for downloading.
-    """
-    enforce_export_limit(db, current_user)
-    try:
-        file_path, file_name, file_size = generate_docx_from_resume_data(
-            name=payload.name or "Resume",
-            header=payload.header_json or {},
-            settings=payload.settings_json or {},
-            sections=payload.sections_json or []
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Word document generation failed: {str(e)}")
-
-    export_record = ExportedResume(
-        user_id=current_user.id,
-        resume_id=payload.resume_id,
-        resume_name=payload.name or "Resume",
-        file_type="docx",
-        file_name=file_name,
-        file_path=file_path,
-        file_size=file_size,
     )
     db.add(export_record)
     db.commit()

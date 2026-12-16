@@ -17,7 +17,7 @@ SECRET_KEY = os.getenv("SECRET_KEY", "pagewise-jwt-secret-key-change-in-producti
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
 
-# Directory for storing exported files (PDF & DOCX)
+# Directory for storing exported files (PDF, PNG & HTML)
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
 os.makedirs(EXPORTS_DIR, exist_ok=True)
 

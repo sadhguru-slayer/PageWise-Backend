@@ -72,6 +72,80 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
     return combined_text
 
 
+def extract_text_from_docx(docx_bytes: bytes) -> str:
+    """
+    Extracts text, table content, and hyperlink URIs from raw Word (.docx) bytes.
+    """
+    import io
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    doc = Document(io.BytesIO(docx_bytes))
+    blocks = []
+    seen_links = set()
+    unique_links = []
+
+    def _collect_links(element):
+        for hlink in element.findall(f".//{qn('w:hyperlink')}"):
+            r_id = hlink.get(qn("r:id"))
+            if not r_id or r_id not in doc.part.rels:
+                continue
+            uri = (doc.part.rels[r_id].target_ref or "").strip()
+            if not uri:
+                continue
+            anchor = "".join(t.text or "" for t in hlink.findall(f".//{qn('w:t')}")).strip()
+            key = (anchor, uri)
+            if key not in seen_links:
+                seen_links.add(key)
+                unique_links.append(key)
+
+    def _para_full_text(p_elem) -> str:
+        # Read all w:t descendants (including inside w:hyperlink, w:smartTag, w:sdt)
+        return "".join(t.text or "" for t in p_elem.findall(f".//{qn('w:t')}")).strip()
+
+    for para in doc.paragraphs:
+        text = _para_full_text(para._p)
+        if text:
+            blocks.append(text)
+        _collect_links(para._p)
+
+    for table in doc.tables:
+        for row in table.rows:
+            row_cells = []
+            for cell in row.cells:
+                cell_text = " ".join(_para_full_text(p._p) for p in cell.paragraphs if _para_full_text(p._p))
+                if cell_text:
+                    row_cells.append(cell_text)
+                for p in cell.paragraphs:
+                    _collect_links(p._p)
+            if row_cells:
+                blocks.append(" | ".join(row_cells))
+
+    combined_text = "\n".join(blocks).strip()
+    if not combined_text:
+        raise ValueError("The uploaded Word document (.docx) does not contain extractable text.")
+
+    text_urls = re.findall(r'(?:https?://|www\.|linkedin\.com/in/|github\.com/)[^\s)\]>]+', combined_text, re.IGNORECASE)
+    for u in text_urls:
+        clean_u = u.strip().rstrip(".,;")
+        if clean_u:
+            full_u = clean_u if clean_u.startswith("http") else f"https://{clean_u}"
+            if ("", full_u) not in seen_links and (clean_u, full_u) not in seen_links:
+                seen_links.add(("", full_u))
+                unique_links.append(("", full_u))
+
+    if unique_links:
+        links_block = ["--- DETECTED DOCX HYPERLINKS & URIs ---"]
+        for anchor, uri in unique_links:
+            if anchor:
+                links_block.append(f"- Anchor: \"{anchor}\" -> URL: {uri}")
+            else:
+                links_block.append(f"- URL: {uri}")
+        combined_text += "\n\n" + "\n".join(links_block)
+
+    return combined_text
+
+
 
 def _build_parse_prompt(
     extracted_text: str,

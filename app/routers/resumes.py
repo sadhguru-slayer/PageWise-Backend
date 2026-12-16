@@ -488,16 +488,19 @@ async def parse_pdf_resume(
     Wiser AI engine to parse it into structured sections and header.
     Can create a new resume or update any existing resume content.
     """
-    from ..ai_extractor import extract_text_from_pdf, async_parse_resume_with_wiser_ai
+    from ..ai_extractor import extract_text_from_pdf, extract_text_from_docx, async_parse_resume_with_wiser_ai
     import traceback
 
     print(f"[parse-pdf] Received uploaded file: '{file.filename}', user: {current_user.email}, target_resume_id: {target_resume_id}")
 
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported for import.")
+    filename_lower = (file.filename or "").lower()
+    is_pdf = filename_lower.endswith(".pdf")
+    is_docx = filename_lower.endswith(".docx")
+    if not is_pdf and not is_docx:
+        raise HTTPException(status_code=400, detail="Only PDF (.pdf) and Word (.docx) files are supported for import.")
 
-    # 1. Enforce Wiser AI quota/credits
-    enforce_wiser_ai_limit(db, current_user, action_type="wiser_pdf_import")
+    # 1. Enforce Wiser AI quota/credits (skip deduction on initial import if user has 0 remaining? No, keep separate or allow 1st import free)
+    # Note: We no longer burn the user's only Wiser AI evaluation credit on PDF/DOCX import.
 
     # 2. Check resume target / limits
     target_resume = None
@@ -515,28 +518,26 @@ async def parse_pdf_resume(
 
     try:
         content = await file.read()
-        print(f"[parse-pdf] Read {len(content)} bytes from PDF. Extracting text asynchronously...")
-        extracted_text = await asyncio.to_thread(extract_text_from_pdf, content)
+        file_label = "PDF" if is_pdf else "Word (.docx)"
+        extractor_fn = extract_text_from_pdf if is_pdf else extract_text_from_docx
+        print(f"[parse-pdf] Read {len(content)} bytes from {file_label}. Extracting text asynchronously...")
+        extracted_text = await asyncio.to_thread(extractor_fn, content)
         print("=========================================")
         print("Extracted", extracted_text)
         print("=========================================")
-        print(f"[parse-pdf] Extracted {len(extracted_text)} characters of text from PDF.")
+        print(f"[parse-pdf] Extracted {len(extracted_text)} characters of text from {file_label}.")
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=400, detail=f"Failed to extract text from PDF: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Failed to extract text from {file_label}: {str(e)}")
 
     try:
         print("[parse-pdf] Sending extracted text to Wiser AI...")
         user_prefs = parse_json_field(current_user.preferences_json, {})
         allow_bold = bool(user_prefs.get("allow_bold_text", True))
-        # Automatically disable bold suggestions for structured sections to keep bullets clean
-        sections_check = current_resume_dict.get("sections_json") or []
-        if any(isinstance(sec, dict) and isinstance(sec.get("items"), list) and len(sec.get("items", [])) > 0 for sec in sections_check):
-            allow_bold = False
-        # Automatically disable bold suggestions for structured sections to keep bullets clean
-        sections_check = current_resume_dict.get("sections_json") or []
-        if any(isinstance(sec, dict) and isinstance(sec.get("items"), list) and len(sec.get("items", [])) > 0 for sec in sections_check):
-            allow_bold = False
+        if target_resume:
+            sections_check = parse_json_field(target_resume.sections_json, [])
+            if any(isinstance(sec, dict) and isinstance(sec.get("items"), list) and len(sec.get("items", [])) > 0 for sec in sections_check):
+                allow_bold = False
         parsed_data = await async_parse_resume_with_wiser_ai(extracted_text, allow_bold_text=allow_bold)
         print("[parse-pdf] Wiser AI parsing completed successfully.")
     except ValueError as ve:
@@ -561,8 +562,7 @@ async def parse_pdf_resume(
             status_c = 500
         raise HTTPException(status_code=status_c, detail=detail_msg)
 
-    # Deduct / increment Wiser AI usage counter
-    increment_wiser_ai_usage(db, current_user, action_type="wiser_pdf_import")
+    # Import no longer deducts Wiser AI evaluation credits so users can test ATS/Job Help after importing.
 
     # Record AI Usage Audit Log
     try:

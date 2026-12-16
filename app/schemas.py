@@ -348,14 +348,6 @@ class ExportHTMLRequest(BaseModel):
     html: str
 
 
-class ExportDocxRequest(BaseModel):
-    resume_id: Optional[int] = None
-    name: str = "Resume"
-    header_json: Any = {}
-    settings_json: Any = {}
-    sections_json: Any = []
-
-
 class ExportedResumeOut(BaseModel):
     id: int
     resume_id: Optional[int]

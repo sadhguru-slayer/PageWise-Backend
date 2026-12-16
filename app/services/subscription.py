@@ -24,7 +24,7 @@ PLAN_CONFIGS: Dict[str, Dict[str, Any]] = {
         "price_inr": 0,
         "duration_days": None,  # Forever
         "resume_limit": 1,
-        "export_limit": 1,      # Per calendar month
+        "export_limit": 10,     # Per calendar month (generous for typo fixes, safe for free-tier infra)
         "wiser_ai_limit": 1,    # Combined allowance (covering both Job Help and ATS)
         "wiser_job_help_limit": 1,
         "wiser_ats_limit": 1,
@@ -33,7 +33,7 @@ PLAN_CONFIGS: Dict[str, Dict[str, Any]] = {
         "features": [
             "1 resume workspace",
             "Unlimited manual editing",
-            "1 export per calendar month",
+            "10 exports per calendar month",
             "1 Wiser AI evaluation allowance, covering both Job Help and ATS",
             "1 standard customizable template",
             "Basic resume editor",
@@ -388,7 +388,7 @@ def enforce_template_limit(db: Session, user: User):
 
 
 def enforce_export_limit(db: Session, user: User):
-    """Enforces export limits before generating PDF, DOCX, PNG, HTML."""
+    """Enforces export limits before generating PDF, PNG, HTML."""
     with quota_lock:
         status_info = get_user_plan_status(db, user)
         limit = status_info["limits"]["exports"]
