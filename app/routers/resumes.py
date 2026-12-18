@@ -9,7 +9,7 @@ from ..database import get_db
 from ..models import Resume, User, ResumeTemplate, ExportedResume, AIUsageLog
 from ..schemas import (
     ResumeCreate, ResumeUpdate, ResumeSummary, ResumeDetail,
-    JDAnalyzeRequest, ATSAnalyzeRequest, ResumeCloneRequest,
+    JDAnalyzeRequest, ATSAnalyzeRequest, InlineEditRequest, InlineObjectEditRequest, WiserRefineRequest, ResumeCloneRequest,
     TemplateCreate, TemplateOut, UsageStats
 )
 from ..auth import get_current_user, get_current_user_optional
@@ -36,27 +36,23 @@ router = APIRouter(prefix="/api/resumes", tags=["Resumes"])
 @router.get("/ai-health")
 async def check_ai_health(current_user: Optional[User] = Depends(get_current_user_optional)):
     """
-    Returns the real-time operational status and model readiness of the Wiser / Gemini AI engine.
+    Returns the real-time operational status of the Wiser AI engine.
     """
-    from ..wiser_runtime import MODELS_TO_TRY, get_gemini_client
+    from ..wiser_runtime import get_gemini_client
     try:
         get_gemini_client()
         return {
             "status": "healthy",
             "available": True,
-            "engine": "Wiser AI / Gemini",
-            "models": MODELS_TO_TRY,
-            "active_model": MODELS_TO_TRY[0] if MODELS_TO_TRY else "default",
-            "message": "AI Engine is operational."
+            "engine": "Wiser AI",
+            "message": "Wiser AI Engine is operational."
         }
-    except Exception as e:
+    except Exception:
         return {
             "status": "degraded",
             "available": False,
-            "engine": "Wiser AI / Gemini",
-            "models": MODELS_TO_TRY,
-            "error": str(e),
-            "message": "AI Engine configuration or credentials unavailable."
+            "engine": "Wiser AI",
+            "message": "Wiser AI Engine is temporarily unavailable."
         }
 
 
@@ -549,16 +545,16 @@ async def parse_pdf_resume(
         err_raw = str(ge)
         err_lower = err_raw.lower()
         if "rate" in err_lower or "429" in err_lower or "quota" in err_lower or "resource_exhausted" in err_lower:
-            detail_msg = "Gemini AI rate limit reached. Please wait a few seconds and try again."
+            detail_msg = "Wiser AI is experiencing high demand. Please wait a few seconds and try again."
             status_c = 429
         elif "api_key" in err_lower or "credential" in err_lower or "unauthenticated" in err_lower or "403" in err_lower:
-            detail_msg = "AI engine authentication error. Please verify the Gemini API configuration."
+            detail_msg = "Wiser AI engine is temporarily unavailable. Please try again later."
             status_c = 503
         elif "timeout" in err_lower or "deadline" in err_lower:
-            detail_msg = "AI engine request timed out. Please try uploading again."
+            detail_msg = "Wiser AI request timed out. Please try uploading again."
             status_c = 504
         else:
-            detail_msg = f"AI extraction error: {err_raw}"
+            detail_msg = "Wiser AI extraction encountered an unexpected issue. Please try again."
             status_c = 500
         raise HTTPException(status_code=status_c, detail=detail_msg)
 
@@ -593,10 +589,12 @@ async def parse_pdf_resume(
     except Exception as log_err:
         print(f"[parse-pdf] Notice: Could not record AIUsageLog: {log_err}")
 
-    # Case 1: Update existing target resume
+    # Case 1: Update existing target resume (clear stale analysis so old checks never linger)
     if target_resume:
         target_resume.header_json = serialize_json_field(parsed_data.get("header", {}))
         target_resume.sections_json = serialize_json_field(parsed_data.get("sections", []))
+        target_resume.jd_analysis_json = "{}"
+        target_resume.target_ats_score = None
         target_resume.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(target_resume)
@@ -761,13 +759,23 @@ async def analyze_job_description(
         if not applied_ids and isinstance(payload.current_resume_override, dict):
             applied_ids = payload.current_resume_override.get("applied_bullet_ids") or payload.current_resume_override.get("applied_suggestion_keys")
 
+        data_source = "override" if (payload.current_resume_override and isinstance(payload.current_resume_override, dict)) else "db"
+        sec_list = current_resume_dict.get("sections_json") or []
+        bullet_total = sum(len(it.get("points") or []) for s in sec_list if isinstance(s, dict) for it in (s.get("items") or []) if isinstance(it, dict))
+        print(f"[Wiser JD] resume_id={payload.resume_id} source={data_source} sections={len(sec_list)} bullets={bullet_total} sig={payload.client_signature}")
+
         analysis_result = await async_analyze_jd_and_ats(
             job_description=payload.job_description,
             current_resume=current_resume_dict,
             previous_resumes=previous_resumes_list,
             allow_bold_text=allow_bold,
-            applied_bullet_ids=applied_ids
+            applied_bullet_ids=applied_ids,
+            db=db,
+            template_key=payload.template_key,
+            force_refresh=bool(payload.force_refresh),
+            client_signature=payload.client_signature,
         )
+        is_cache_hit = bool((analysis_result.get("meta") or {}).get("cache_hit", False))
 
         # Persist analysis only on editable (unlocked) workspaces
         valid_res_id = None
@@ -817,18 +825,20 @@ async def analyze_job_description(
         db.add(log_entry)
         db.commit()
 
-        increment_wiser_ai_usage(db, current_user, action_type="wiser_job_help")
+        if not is_cache_hit:
+            increment_wiser_ai_usage(db, current_user, action_type="wiser_job_help")
 
         return {
             "success": True,
+            "cache_hit": is_cache_hit,
             "data": analysis_result
         }
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as ge:
+    except Exception:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"JD & ATS analysis failed: {str(ge)}")
+        raise HTTPException(status_code=500, detail="Wiser AI job analysis failed. Please try again.")
 
 
 @router.post("/analyze-ats")
@@ -887,18 +897,29 @@ async def analyze_standalone_resume_ats(
         if not applied_ids and isinstance(payload.current_resume_override, dict):
             applied_ids = payload.current_resume_override.get("applied_bullet_ids") or payload.current_resume_override.get("applied_suggestion_keys")
 
+        data_source = "override" if (payload.current_resume_override and isinstance(payload.current_resume_override, dict)) else "db"
+        sec_list = current_resume_dict.get("sections_json") or []
+        bullet_total = sum(len(it.get("points") or []) for s in sec_list if isinstance(s, dict) for it in (s.get("items") or []) if isinstance(it, dict))
+        print(f"[Wiser ATS] resume_id={payload.resume_id} source={data_source} sections={len(sec_list)} bullets={bullet_total} sig={payload.client_signature}")
+
         analysis_result = await async_analyze_standalone_ats(
             current_resume=current_resume_dict,
             allow_bold_text=allow_bold,
-            applied_bullet_ids=applied_ids
+            applied_bullet_ids=applied_ids,
+            db=db,
+            template_key=payload.template_key,
+            force_refresh=bool(payload.force_refresh),
+            client_signature=payload.client_signature,
         )
+        is_cache_hit = bool((analysis_result.get("meta") or {}).get("cache_hit", False))
 
         usage_info = analysis_result.pop("_usage", {}) if isinstance(analysis_result, dict) else {}
         ai_model_name = analysis_result.pop("_ai_model", "Wiser AI Engine") if isinstance(analysis_result, dict) else "Wiser AI Engine"
         ats_ck = analysis_result.get("ats_check", {})
         inferred = analysis_result.get("inferred_domain", {})
 
-        # If resume_id provided, update target_ats_score on the resume
+        # If resume_id provided, persist both score and latest analysis on editable workspaces
+        # so reloading the page never resurrects an older JD analysis.
         valid_res_id = None
         if payload.resume_id:
             res_to_update = db.query(Resume).filter(
@@ -908,8 +929,11 @@ async def analyze_standalone_resume_ats(
             ).first()
             if res_to_update:
                 valid_res_id = res_to_update.id
-                if ats_ck.get("overall_score") is not None:
-                    res_to_update.target_ats_score = ats_ck.get("overall_score")
+                active_ids = get_user_active_workspace_ids(db, current_user)
+                if res_to_update.id in active_ids:
+                    if ats_ck.get("overall_score") is not None:
+                        res_to_update.target_ats_score = ats_ck.get("overall_score")
+                    res_to_update.jd_analysis_json = json.dumps(analysis_result)
                     db.commit()
 
         # Log AI action for Wiser usage tracking
@@ -937,10 +961,12 @@ async def analyze_standalone_resume_ats(
         db.add(log_entry)
         db.commit()
 
-        increment_wiser_ai_usage(db, current_user, action_type="wiser_ats_check")
+        if not is_cache_hit:
+            increment_wiser_ai_usage(db, current_user, action_type="wiser_ats_check")
 
         return {
             "success": True,
+            "cache_hit": is_cache_hit,
             "data": analysis_result
         }
     except ValueError as ve:
@@ -948,7 +974,169 @@ async def analyze_standalone_resume_ats(
     except Exception as ge:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Wiser ATS analysis failed: {str(ge)}")
+        raise HTTPException(status_code=500, detail="Wiser AI analysis failed. Please try again.")
+
+
+@router.post("/inline-edit")
+async def run_inline_edit(
+    payload: InlineEditRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Ultra-low-token Ctrl+L in-place quick edit endpoint for grammar, spelling,
+    clarity, and rich-text styling. Separate daily cap (does not consume ATS/JD credits).
+    """
+    from ..inline_edit import INLINE_EDIT_DAILY_LIMITS, async_run_inline_edit
+
+    sub = get_or_create_subscription(db, current_user.id)
+    daily_limit = INLINE_EDIT_DAILY_LIMITS.get(sub.plan_type or "free", 20)
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    used_today = (
+        db.query(AIUsageLog)
+        .filter(
+            AIUsageLog.user_id == current_user.id,
+            AIUsageLog.action_type == "wiser_inline_edit",
+            AIUsageLog.created_at >= day_start,
+        )
+        .count()
+    )
+    if used_today >= daily_limit:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily quick-edit limit reached ({daily_limit}/day on your current plan). Pure formatting commands still run instantly locally.",
+        )
+
+    try:
+        result = await async_run_inline_edit(
+            text=payload.text,
+            instruction=payload.instruction,
+            mode=payload.mode,
+            section_title=payload.section_title or "",
+        )
+        usage_info = result.pop("_usage", {}) if isinstance(result, dict) else {}
+        db.add(AIUsageLog(
+            user_id=current_user.id,
+            resume_id=payload.resume_id,
+            action_type="wiser_inline_edit",
+            ai_model="Wiser AI",
+            tokens_used=usage_info.get("total_tokens", 0),
+            input_tokens=usage_info.get("input_tokens", 0),
+            output_tokens=usage_info.get("output_tokens", 0),
+            meta_json=json.dumps({"mode": payload.mode}),
+        ))
+        db.commit()
+        return {"success": True, "data": result, "remaining_today": max(0, daily_limit - used_today - 1)}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Wiser AI quick edit is temporarily unavailable. Please try again.")
+
+
+@router.post("/inline-edit-object")
+async def run_inline_object_edit(
+    payload: InlineObjectEditRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Whole-object quick edit for structured entries (Position, Project, Education,
+    Skills & Technologies, Certification). Schema-whitelisted, zero-hallucination guarded,
+    and returns structured per-field & per-bullet diffs.
+    """
+    from ..inline_edit import INLINE_EDIT_DAILY_LIMITS, async_run_inline_object_edit
+
+    sub = get_or_create_subscription(db, current_user.id)
+    daily_limit = INLINE_EDIT_DAILY_LIMITS.get(sub.plan_type or "free", 20)
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    used_today = (
+        db.query(AIUsageLog)
+        .filter(
+            AIUsageLog.user_id == current_user.id,
+            AIUsageLog.action_type == "wiser_inline_edit",
+            AIUsageLog.created_at >= day_start,
+        )
+        .count()
+    )
+    if used_today >= daily_limit:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily quick-edit limit reached ({daily_limit}/day on your current plan).",
+        )
+
+    try:
+        result = await async_run_inline_object_edit(
+            item=payload.item,
+            section_type=payload.section_type,
+            instruction=payload.instruction,
+            section_title=payload.section_title or "",
+        )
+        usage_info = result.pop("_usage", {}) if isinstance(result, dict) else {}
+        db.add(AIUsageLog(
+            user_id=current_user.id,
+            resume_id=payload.resume_id,
+            action_type="wiser_inline_edit",
+            ai_model="Wiser AI",
+            tokens_used=usage_info.get("total_tokens", 0),
+            input_tokens=usage_info.get("input_tokens", 0),
+            output_tokens=usage_info.get("output_tokens", 0),
+            meta_json=json.dumps({"mode": "object", "section_type": payload.section_type}),
+        ))
+        db.commit()
+        return {"success": True, "data": result, "remaining_today": max(0, daily_limit - used_today - 1)}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Wiser AI quick edit is temporarily unavailable. Please try again.")
+
+
+@router.post("/wiser-refine")
+async def refine_wiser_proposal(
+    payload: WiserRefineRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Cooperative clarification endpoint: refines a single Wiser AI proposal
+    using the candidate's confirmed answers without re-running the whole resume.
+    """
+    from ..jd_analyzer import async_refine_proposal_with_answers
+
+    if not isinstance(payload.proposal, dict):
+        raise HTTPException(status_code=400, detail="A valid proposal object is required.")
+
+    current_resume_dict = payload.current_resume_override if isinstance(payload.current_resume_override, dict) else {"header_json": {}, "sections_json": []}
+    try:
+        updated = await async_refine_proposal_with_answers(
+            proposal=payload.proposal,
+            answers=payload.answers or {},
+            current_resume=current_resume_dict,
+            job_description=payload.job_description,
+        )
+        usage_info = updated.pop("_usage", {}) if isinstance(updated, dict) else {}
+        log_entry = AIUsageLog(
+            user_id=current_user.id,
+            resume_id=payload.resume_id,
+            action_type="wiser_refine",
+            ai_model="Wiser AI",
+            tokens_used=usage_info.get("total_tokens", 0),
+            input_tokens=usage_info.get("input_tokens", 0),
+            output_tokens=usage_info.get("output_tokens", 0),
+            meta_json=json.dumps({"proposal_id": payload.proposal.get("id")}),
+        )
+        db.add(log_entry)
+        db.commit()
+        return {"success": True, "proposal": updated}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Wiser AI refinement failed. Please try again.")
 
 
 

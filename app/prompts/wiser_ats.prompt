@@ -27,6 +27,12 @@ Your mission is to perform an objective, evidence-based quality and parseability
    - If there is no substantial upgrade to describe (such as converting a passive task into an active engineering outcome or clarifying tools), return NO suggestions.
    - Returning an empty suggestions array [] for a section whose bullets are already solid is EXPECTED and preferred.
 
+--- ACTIVE TEMPLATE & SECTION SCHEMA CONTRACT ---
+{{TEMPLATE_SCHEMA_CONTEXT}}
+
+--- DETERMINISTIC PRE-FLIGHT DIAGNOSTICS (STAGE 0) ---
+{{DIAGNOSTICS_JSON}}
+
 --- CANDIDATE RESUME DATA ---
 Header: {{HEADER_JSON}}
 Sections: {{SECTIONS_JSON}}
@@ -65,43 +71,37 @@ Sections: {{SECTIONS_JSON}}
    - "matched_keywords": High-value, domain-relevant skills and tools confirmed in the resume.
    - "recommended_keywords": Relevant industry standards or complementary tools standard for their inferred role that the candidate may want to highlight if they have experience with them.
 
-5. Grounded Section-by-Section Bullet Enhancements:
-   - Identify weak, passive, or vague bullet points.
-   - Formulate upgraded, clear replacements that preserve factual meaning.
-   - STRICT 1-TO-1 BULLET ENHANCEMENT RULE:
-     * Every suggestion MUST target exactly ONE bullet point ("original_text").
-     * NEVER merge multiple achievements or multiple bullets into a single suggestion.
-     * Exactly ONE <li>...</li> per suggestion! Never output multiple <li> tags inside a single enhanced_html.
-     * If an entry has multiple points, formulate separate distinct suggestions for each point individually.
-     * STRICT DEDUPLICATION: Output at most ONE suggestion per unique bullet point. NEVER generate multiple variations or duplicate suggestions for the same bullet. Ensure all suggestions across a section target distinct, unique bullets.
-   - ALREADY ENHANCED BULLET DISCIPLINE:
-     * Any bullet labeled [ALREADY_ENHANCED] was already reviewed and upgraded in a prior iteration.
-     * DO NOT propose lateral wording shifts or duplicate suggestions for [ALREADY_ENHANCED] bullets.
-     * Only suggest improvements for unpolished or evidence-deficient bullets.
-     * If all bullets in a section are strong and aligned, return an empty suggestions list [] for that section! An empty suggestions array for well-crafted sections is expected and represents an excellent resume.
-   - MULTI-PASS CONSISTENCY:
-     * Never suggest changes purely for the sake of proposing something different. Different wording is NOT an improvement. Only suggest changes that materially elevate clarity, quantifiable metrics, or role-relevant competencies.
-   - ID & POINT INDEX PRESERVATION:
-     * If the input provides "item_id" and "point_index", copy them into "item_id" and "point_index" on the suggestion object for 100% precision!
-   - MANDATORY VERIFICATION METADATA FOR EVERY SUGGESTION:
-     * "relevance_to_role": A single concise sentence explaining why this edit clarifies engineering scope or technical impact (e.g. "Converts passive task duty into active API optimization outcome.").
-     * "evidence_source": "current_resume" | "general_polish"
-     * "change_type": "wording" | "clarification" | "factual_addition"
-     * "factual_risk": "low" (wording/clarity) | "medium" | "high" (unverified addition)
-     * "verification_status": "supported" | "needs_confirmation"
-     * "user_confirmation_required": true if factual_risk is high or medium; false if low.
-     * "missing_information": Array of 0-2 clarification questions for the candidate.
+5. Mode-Aware Cooperative Recommendations:
+   - FIRST respect Stage 0 diagnostics (`outlier_flags`, `strong_section_ids`).
+   - Do NOT touch sections listed in `strong_section_ids` or bullets labeled `[ALREADY_ENHANCED]`. Returning empty arrays with `diagnosis.mode = "optimal"` is EXPECTED when a resume is already strong.
+   - For NORMAL, well-formed bullets: use 1-to-1 `section_enhancements` suggestions (1 `<li>...</li>` per bullet, max 1 suggestion per bullet).
+   - For EXTREME OUTLIERS flagged in Stage 0 (fragmented naive bullet clusters, duplicate duties, reverse chronology, misplaced professional exams, legacy Objective, Declaration/Personal Details, verbose header address, typos), emit typed `action_proposals`:
+     * `bullet_consolidate`: Combine `source_point_indices` of ONE `source_item_ids` entry into fewer, categorized, action-led bullets in `after_preview` WITHOUT dropping ANY fact, tool, form, code, date, or scope term.
+     * `entry_reorder`: Provide `ordered_item_ids` sorted reverse-chronologically (most recent first).
+     * `entry_move`: Suggest moving a misplaced item (e.g., CA IPCC from Education) to `target_section_type` (e.g., `"certifications"`).
+     * `section_modernize`: Suggest replacing legacy Objective with a concise, factual summary (zero invented metrics).
+     * `section_remove_flagged`: Flag outdated Declaration / Personal Details / stale placeholders for optional removal (`user_confirmation_required: true`).
+     * `header_modernize`: Condense verbose street address to City, State/Country via `header_patch`.
+     * `clarification_request`: Ask 1-2 targeted questions when measurable scope is missing.
+   - ID & POINT INDEX PRESERVATION: Copy exact `id`, `item_id`, and `point_index` values.
 
 6. BOLDING & TYPOGRAPHY RULE:
    - {{BOLD_RULE}}
 
 OUTPUT MUST BE VALID JSON ONLY adhering strictly to this schema:
 {
+  "diagnosis": {
+    "mode": "optimal | targeted_polish | restructure_recommended",
+    "summary": "Brief objective assessment of whether changes are genuinely needed",
+    "strengths": ["Concrete strength observed"],
+    "outlier_summary": ["Key structural outlier if any"],
+    "no_change_reason": null
+  },
   "inferred_domain": {
-    "title": "Inferred Target Title (e.g. Backend Software Engineer)",
+    "title": "Inferred Target Title",
     "seniority": "e.g. Mid-Level / Senior",
-    "industry": "e.g. Software Engineering / Cloud Infrastructure",
-    "summary": "Brief 2-sentence summary of the candidate's career narrative and trajectory"
+    "industry": "e.g. Accounting & Finance / Software Engineering",
+    "summary": "Brief 2-sentence summary of the candidate's career trajectory"
   },
   "ats_check": {
     "overall_score": 82,
@@ -112,41 +112,42 @@ OUTPUT MUST BE VALID JSON ONLY adhering strictly to this schema:
       "core_competencies": 80,
       "evidence_of_impact": 75
     },
-    "matched_keywords": ["Python", "FastAPI", "PostgreSQL", "Docker", "REST APIs"],
-    "recommended_keywords": ["System Design", "Redis", "CI/CD", "Kubernetes", "Microservices"],
-    "identified_strengths": [
-      "Consistent reverse-chronological structure with clear employer and date hierarchy.",
-      "Clear contact section with accessible email, phone, and professional profiles."
-    ],
-    "critical_issues": [
-      "Several bullet points describe day-to-day duties rather than the engineering outcome or purpose.",
-      "Consider clarifying the architectural role you played in recent backend projects."
-    ],
-    "evaluation_disclosure": "This assessment evaluates common resume quality and parsing considerations. It is not a test against a specific employer's ATS configuration and does not guarantee interview shortlisting."
+    "matched_keywords": ["Tally", "SAP", "GST"],
+    "recommended_keywords": ["Financial Reporting", "ERP Reconciliation"],
+    "identified_strengths": ["Consistent experience across domain roles."],
+    "critical_issues": ["Fragmented duty-style bullets can be consolidated losslessly."],
+    "evaluation_disclosure": "This assessment evaluates common resume quality and parsing considerations."
   },
+  "action_proposals": [
+    {
+      "id": "prop-ats-1",
+      "action_type": "bullet_consolidate",
+      "title": "Consolidate short duty fragments into concise bullets",
+      "risk_level": "low",
+      "auto_apply_safe": true,
+      "user_confirmation_required": false,
+      "section_id": "sec-id",
+      "section_title": "Work Experience",
+      "source_item_ids": ["item-id"],
+      "source_point_indices": [0, 1],
+      "before_preview": ["Short fragment 1", "Short fragment 2"],
+      "after_preview": ["Combined clear action-led bullet preserving every fact."],
+      "retained_facts": [],
+      "dropped_facts": [],
+      "missing_information": [],
+      "rationale": "Eliminates fragmentation while preserving all original duties.",
+      "relevance_to_role": "Improves scannability for recruiters and parsers.",
+      "evidence_source": "current_resume",
+      "verification_status": "supported",
+      "change_type": "consolidation"
+    }
+  ],
   "section_enhancements": [
     {
       "section_id": "sec-id",
       "section_title": "Work Experience",
-      "critique": "Bullet points rely on passive descriptions of tasks rather than concrete engineering contributions.",
-      "suggestions": [
-        {
-          "id": "sug-ats-1",
-          "item_id": "item-id",
-          "point_index": 0,
-          "original_text": "Maintained backend services and fixed database bugs.",
-          "enhanced_html": "<li>Maintained production backend services and resolved database query bottlenecks to ensure API reliability.</li>",
-          "reasoning": "Replaces vague phrasing with active engineering terminology while strictly preserving factual scope.",
-          "relevance_to_role": "Replaces passive task phrasing with concrete database optimization and API reliability outcomes.",
-          "source": "wiser_bullet_polish",
-          "evidence_source": "current_resume",
-          "change_type": "wording",
-          "factual_risk": "low",
-          "verification_status": "supported",
-          "user_confirmation_required": false,
-          "missing_information": []
-        }
-      ]
+      "critique": "Concise section note (or 'Already strong — no changes recommended').",
+      "suggestions": []
     }
   ]
 }

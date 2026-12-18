@@ -36,10 +36,15 @@ STRONG_ACTION_VERBS = {
     # Delivery & Operations
     "delivered", "maintained", "administered", "published", "secured",
     "monitored", "managed", "coordinated", "collaborated", "facilitated",
+    # Finance, Accounting & Compliance
+    "reconciled", "filed", "prepared", "verified", "processed", "tallied",
+    "complied", "disbursed", "finalized", "recorded", "reported", "submitted",
+    "balanced", "allocated", "billed", "settled", "booked", "reviewed",
     # Present Tense (for current roles)
     "architect", "engineer", "lead", "scale", "develop", "build", "design",
     "implement", "deploy", "optimize", "automate", "enhance", "deliver",
-    "manage", "maintain", "direct", "analyze", "integrate"
+    "manage", "maintain", "direct", "analyze", "integrate", "reconcile",
+    "prepare", "file", "verify", "coordinate", "record", "audit"
 }
 
 WEAK_PASSIVE_STARTERS = [
@@ -502,11 +507,12 @@ def match_and_reconcile_keywords(
 def compute_legit_ats_evaluation(
     current_resume: Dict[str, Any],
     ai_data: Dict[str, Any],
-    job_description: Optional[str] = None
+    job_description: Optional[str] = None,
+    outlier_flags: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Computes accurate, explainable, and reproducible ATS evaluation:
-    1. Structure & Parseability: Deterministically computed from header and section hierarchy.
+    1. Structure & Parseability: Deterministically computed from header, section hierarchy, and Stage 0 outliers.
     2. Content Specificity: Deterministically computed from action verbs and passive voice analysis.
     3. Quantified Impact: Deterministically computed from metrics density (% of quantified bullets).
     4. Keyword Coverage: Deterministically computed from regex match ratio against resume text.
@@ -515,8 +521,24 @@ def compute_legit_ats_evaluation(
     corpus_lower = extract_full_text(current_resume)
     jd_lower = (job_description or "").strip().lower()
 
-    # 1. Structure audit
+    # 1. Structure audit (+ deterministic Stage 0 outlier penalties)
     structure_score, structure_feedback = audit_structure_and_parseability(current_resume)
+    if outlier_flags:
+        penalty = 0
+        for fl in outlier_flags:
+            code = fl.get("code")
+            if code == "REVERSE_CHRONOLOGY_VIOLATION":
+                penalty += 12
+                structure_feedback.insert(0, fl.get("message") or "Work Experience should be reverse-chronological.")
+            elif code == "OUTDATED_DECLARATION_BLOCK":
+                penalty += 6
+            elif code == "STALE_DATE_PLACEHOLDER":
+                penalty += 8
+            elif code == "SENSITIVE_PERSONAL_DETAILS":
+                penalty += 4
+            elif code == "OBJECTIVE_INSTEAD_OF_SUMMARY":
+                penalty += 4
+        structure_score = max(20, structure_score - min(penalty, 28))
 
     # 2. Specificity & Impact audit
     specificity_score, impact_score, content_feedback = audit_content_and_impact(current_resume)

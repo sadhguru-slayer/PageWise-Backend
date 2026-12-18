@@ -354,6 +354,7 @@ class ExportedResumeOut(BaseModel):
     resume_name: str
     file_type: str
     file_name: str
+    download_name: Optional[str] = None
     file_size: int
     target_job_title: Optional[str] = None
     target_company: Optional[str] = None
@@ -372,6 +373,9 @@ class JDAnalyzeRequest(BaseModel):
     current_resume_override: Optional[Any] = None
     include_all_user_resumes: Optional[bool] = False
     applied_bullet_ids: Optional[List[str]] = None
+    template_key: Optional[str] = None
+    force_refresh: Optional[bool] = False
+    client_signature: Optional[str] = None
 
 
 class ATSAnalyzeRequest(BaseModel):
@@ -379,6 +383,36 @@ class ATSAnalyzeRequest(BaseModel):
     resume_id: Optional[int] = None
     current_resume_override: Optional[Any] = None
     applied_bullet_ids: Optional[List[str]] = None
+    template_key: Optional[str] = None
+    force_refresh: Optional[bool] = False
+    client_signature: Optional[str] = None
+
+
+class InlineEditRequest(BaseModel):
+    """Ultra-low-token Ctrl+L in-place quick edit request."""
+    text: str = Field(..., min_length=1, max_length=3000)
+    instruction: str = Field(..., min_length=1, max_length=350)
+    mode: str = "plain_text"  # "plain_text" | "rich_text"
+    section_title: Optional[str] = ""
+    resume_id: Optional[int] = None
+
+
+class InlineObjectEditRequest(BaseModel):
+    """Whole-object quick edit request for rigid structured entries."""
+    item: dict
+    section_type: str = "experience"
+    instruction: str = Field(..., min_length=1, max_length=350)
+    section_title: Optional[str] = ""
+    resume_id: Optional[int] = None
+
+
+class WiserRefineRequest(BaseModel):
+    """Cooperative clarification request: refine one proposal using user-confirmed answers."""
+    resume_id: Optional[int] = None
+    proposal: Any
+    answers: dict
+    job_description: Optional[str] = None
+    current_resume_override: Optional[Any] = None
 
 
 # ─── Usage Stats Schema ───────────────────────────────────────────────────────

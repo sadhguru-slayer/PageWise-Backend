@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -14,6 +15,54 @@ from ..export_service import generate_pdf_from_html, generate_image_from_html, g
 from ..services.subscription import enforce_export_limit, increment_export_usage, require_export_quota
 
 router = APIRouter(prefix="/api/exports", tags=["Exports"])
+
+
+def build_download_filename(resume_name: Optional[str], file_type: Optional[str], fallback_file_name: Optional[str] = None) -> str:
+    """
+    Returns a clean, human-readable download filename using the exact editable name
+    the user chose in the frontend (preserving spaces & readability), while keeping
+    the UUID-suffixed file_name strictly for unique disk storage.
+    """
+    ext = (file_type or "pdf").strip().lower().lstrip(".")
+    if ext not in ("pdf", "png", "html", "docx"):
+        ext = "pdf"
+
+    raw = (resume_name or "").strip()
+    if not raw and fallback_file_name:
+        raw = os.path.splitext(os.path.basename(fallback_file_name))[0]
+    if not raw:
+        raw = "Resume"
+
+    # Strip illegal filesystem characters and control chars; preserve spaces & readable punctuation
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+
+    # Avoid double extensions like "My Resume.pdf.pdf"
+    if cleaned.lower().endswith(f".{ext}"):
+        cleaned = cleaned[: -(len(ext) + 1)].strip(" .")
+
+    if not cleaned:
+        cleaned = "Resume"
+
+    # Cap base length safely for Windows/macOS/Linux filesystems
+    cleaned = cleaned[:120].strip(" .")
+    return f"{cleaned}.{ext}"
+
+
+def _serialize_export(export_record: ExportedResume) -> dict:
+    return {
+        "id": export_record.id,
+        "resume_id": export_record.resume_id,
+        "resume_name": export_record.resume_name,
+        "file_type": export_record.file_type,
+        "file_name": export_record.file_name,
+        "download_name": build_download_filename(export_record.resume_name, export_record.file_type, export_record.file_name),
+        "file_size": export_record.file_size,
+        "target_job_title": export_record.target_job_title,
+        "target_company": export_record.target_company,
+        "template_name": export_record.template_name,
+        "created_at": export_record.created_at,
+    }
 
 
 @router.post("/pdf", response_model=ExportedResumeOut, status_code=status.HTTP_201_CREATED)
@@ -73,7 +122,7 @@ async def export_pdf(
 
     increment_export_usage(db, current_user)
 
-    return export_record
+    return _serialize_export(export_record)
 
 
 @router.post("/image", response_model=ExportedResumeOut, status_code=status.HTTP_201_CREATED)
@@ -131,7 +180,7 @@ async def export_image(
 
     increment_export_usage(db, current_user)
 
-    return export_record
+    return _serialize_export(export_record)
 
 
 @router.post("/html", response_model=ExportedResumeOut, status_code=status.HTTP_201_CREATED)
@@ -189,7 +238,7 @@ async def export_html(
 
     increment_export_usage(db, current_user)
 
-    return export_record
+    return _serialize_export(export_record)
 
 
 @router.get("", response_model=List[ExportedResumeOut])
@@ -204,7 +253,7 @@ def list_exports(
         .order_by(ExportedResume.created_at.desc())
         .all()
     )
-    return exports
+    return [_serialize_export(e) for e in exports]
 
 
 @router.get("/download/{export_id}")
@@ -245,9 +294,10 @@ def download_export(
     else:
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
+    download_filename = build_download_filename(export.resume_name, export.file_type, export.file_name)
     return FileResponse(
         path=export.file_path,
-        filename=export.file_name,
+        filename=download_filename,
         media_type=media_type,
     )
 

@@ -165,6 +165,8 @@ def compact_sections(
     applied_set = set(str(k) for k in (applied_bullet_ids or []))
     compact = []
     for sec in sections or []:
+        if not isinstance(sec, dict):
+            continue
         items = sec.get("items") or []
         compact_items = []
 
@@ -173,9 +175,6 @@ def compact_sections(
                 if not isinstance(it, dict):
                     continue
                 item_id = str(it.get("id") or "")
-                title = it.get("title") or it.get("project_title") or it.get("institution") or it.get("name") or it.get("category") or ""
-                company = it.get("company") or it.get("role") or it.get("issuer") or ""
-                summary = it.get("summary") or ""
                 pts = it.get("points") or []
                 skills = it.get("skills") or []
 
@@ -196,31 +195,70 @@ def compact_sections(
                                 "already_enhanced": is_applied,
                             })
 
-                item_dict = {
+                item_dict: Dict[str, Any] = {
                     "item_id": item_id,
-                    "title": title,
-                    "company": company,
-                    "summary": summary,
-                    "points": indexed_points,
                 }
+                # Preserve all canonical structured fields so Wiser can detect
+                # chronology, duplicate stints, GPAs, tech stacks, links, and drift.
+                for field_key in (
+                    "title",
+                    "company",
+                    "role",
+                    "project_title",
+                    "institution",
+                    "degree",
+                    "name",
+                    "issuer",
+                    "category",
+                    "location",
+                    "start_date",
+                    "end_date",
+                    "date",
+                    "current",
+                    "gpa",
+                    "url",
+                    "summary",
+                ):
+                    val = it.get(field_key)
+                    if val not in (None, "", []):
+                        item_dict[field_key] = val
+
+                item_dict["points"] = indexed_points
+
                 if isinstance(skills, list) and skills:
                     item_dict["skills"] = [str(s) for s in skills if s]
+                tech_stack = it.get("tech_stack")
+                if isinstance(tech_stack, list) and tech_stack:
+                    item_dict["tech_stack"] = [str(t) for t in tech_stack if t]
+                links = it.get("links")
+                if isinstance(links, list) and links:
+                    item_dict["links"] = [
+                        {"label": l.get("label", "Link"), "url": l.get("url", "")}
+                        for l in links
+                        if isinstance(l, dict) and l.get("url")
+                    ]
 
                 compact_items.append(item_dict)
 
-        # Only use contentHtml if there are no structured items to avoid passing the same points twice to LLMs
+        # Only use contentHtml if there are no structured items to avoid passing the same points twice
         content_html = ""
         if not compact_items:
             content_html = sec.get("contentHtml") or sec.get("content") or ""
             if not isinstance(content_html, str):
                 content_html = extract_plain_text(content_html)
 
-        compact.append({
+        sec_entry: Dict[str, Any] = {
             "id": sec.get("id"),
+            "type": sec.get("type") or "",
             "title": sec.get("title"),
+            "order": sec.get("order"),
+            "visible": sec.get("visible", True),
             "items": compact_items,
             "contentHtml": content_html[:max_chars] if len(content_html) > max_chars else content_html,
-        })
+        }
+        if sec.get("links"):
+            sec_entry["links"] = sec.get("links")
+        compact.append(sec_entry)
     return compact
 
 
@@ -267,6 +305,7 @@ async def _execute_gemini_models(
     key_label: str = "GEMINI_API_KEY",
     model_list: Optional[List[str]] = None,
     thinking_budget: Optional[int] = None,
+    system_prompt: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Tries the configured Gemini model chain for a specific client.
@@ -276,10 +315,12 @@ async def _execute_gemini_models(
     for model_name in models:
         t0 = time.time()
         try:
-            config_kwargs = {
+            config_kwargs: Dict[str, Any] = {
                 "response_mime_type": "application/json",
                 "temperature": temperature,
             }
+            if system_prompt and system_prompt.strip():
+                config_kwargs["system_instruction"] = system_prompt.strip()
             if thinking_budget is not None and thinking_budget > 0:
                 config_kwargs["thinking_config"] = types.ThinkingConfig(
                     thinking_budget=thinking_budget
@@ -496,14 +537,16 @@ async def _execute_sarvam_completion(
     prompt: Any,
     temperature: float = 0.1,
     timeout: float = 90.0,
-    model_override: Optional[str] = None
+    model_override: Optional[str] = None,
+    system_prompt: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Executes chat completion using the official SarvamAI Python SDK (sarvamai).
+    Supports clean system + user message separation for engine parity.
     """
     sarvam_key = (os.getenv("SARVAM_API_KEY") or os.getenv("SARVAM_AI_API_KEY") or "").strip()
     if not sarvam_key:
-        print("[Sarvam AI] No SARVAM_API_KEY found in environment.")
+        print("[Wiser AI] Secondary engine key not configured.")
         return None
 
     # Flatten prompt to string if needed
@@ -514,6 +557,11 @@ async def _execute_sarvam_completion(
     else:
         prompt_str = str(prompt)
 
+    messages: List[Dict[str, str]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": prompt_str})
+
     model_name = model_override or os.getenv("SARVAM_MODEL", FALLBACK_MODEL)
     max_tokens_val = int(os.getenv("SARVAM_MAX_TOKENS", "8192"))
 
@@ -523,7 +571,7 @@ async def _execute_sarvam_completion(
         response = await asyncio.wait_for(
             client.chat.completions(
                 model=model_name,
-                messages=[{"role": "user", "content": prompt_str}],
+                messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens_val,
                 response_format={"type": "json_object"},
@@ -547,7 +595,13 @@ async def _execute_sarvam_completion(
         # If model exhausted tokens in reasoning (finish_reason == 'length' and text is empty)
         if not text and model_name != "sarvam-105b-conversations":
             print(f"[Sarvam AI SDK] {model_name} returned empty content (finish_reason={finish_reason}). Retrying with sarvam-105b-conversations...")
-            return await _execute_sarvam_completion(prompt, temperature=temperature, timeout=timeout, model_override="sarvam-105b-conversations")
+            return await _execute_sarvam_completion(
+                prompt,
+                temperature=temperature,
+                timeout=timeout,
+                model_override="sarvam-105b-conversations",
+                system_prompt=system_prompt,
+            )
 
         if not text:
             print(f"[Sarvam AI SDK] {model_name} returned empty response.")
@@ -583,16 +637,35 @@ async def _execute_sarvam_completion(
         return None
 
 
+def _parse_json_payload(response_text: str) -> Optional[Dict[str, Any]]:
+    cleaned = clean_markdown_json(response_text)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        match = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(1))
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+    return None
+
+
 async def async_generate_json(
     prompt: Any,
     temperature: float = 0.2,
     timeout: float = 12.0,
     task: str = "parse",
+    system_prompt: Optional[str] = None,
+    required_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Multi-tier resilient LLM execution pipeline with true token usage tracking.
-    When USE_SARVAM_PRIMARY is True, Sarvam AI (sarvam-105b-conversations) is invoked first.
-    If Sarvam or Gemini fail, they seamlessly fall back to each other.
+    Multi-tier resilient, engine-agnostic JSON execution pipeline with
+    unified system+user prompting, JSON validation, and neutral error messaging.
     """
     exec_result: Optional[Dict[str, Any]] = None
 
@@ -600,50 +673,74 @@ async def async_generate_json(
         models_to_use = JD_REASONING_MODELS
         thinking_budget = 1024
         eff_timeout = max(timeout, 30.0)
+    elif task == "small_edit":
+        models_to_use = [
+            "models/gemini-3.1-flash-lite",
+            "models/gemini-3.5-flash-lite",
+            "models/gemini-3.8-flash",
+        ]
+        thinking_budget = None
+        eff_timeout = min(max(timeout, 8.0), 18.0)
     else:
         models_to_use = PARSE_MODELS
         thinking_budget = None
         eff_timeout = timeout
 
-    # ── Tier 1: Primary Gemini Key (models in sequence) ────────────────────
-    primary_client = get_gemini_client("primary")
-    if primary_client:
-        exec_result = await _execute_gemini_models(
-            primary_client,
-            prompt,
-            temperature=temperature,
-            timeout=eff_timeout,
-            key_label="GEMINI_API_KEY (Primary)",
-            model_list=models_to_use,
-            thinking_budget=thinking_budget,
-        )
+    def _is_valid_dict(obj: Optional[Dict[str, Any]]) -> bool:
+        if not obj or not isinstance(obj, dict):
+            return False
+        if required_keys:
+            return all(k in obj for k in required_keys)
+        return True
 
-    # ── Tier 2: Secondary Gemini Key Backup (models in sequence) ───────────
-    if not exec_result:
-        secondary_client = get_gemini_client("secondary")
-        if secondary_client:
-            print("[Wiser AI Fallback] Primary Gemini key chains exhausted. Activating Tier 2: GEMINI_API_KEY_2 backup...")
-            exec_result = await _execute_gemini_models(
-                secondary_client,
-                prompt,
+    async def _run_tiers(eff_prompt: Any) -> Optional[Dict[str, Any]]:
+        result = None
+        primary_client = get_gemini_client("primary")
+        if primary_client:
+            result = await _execute_gemini_models(
+                primary_client,
+                eff_prompt,
                 temperature=temperature,
                 timeout=eff_timeout,
-                key_label="GEMINI_API_KEY_2 (Secondary Backup)",
+                key_label="GEMINI_API_KEY (Primary)",
                 model_list=models_to_use,
                 thinking_budget=thinking_budget,
+                system_prompt=system_prompt,
             )
 
-    # ── Tier 3: Sarvam AI Fallback ─────────────────────────────────────────
-    if not exec_result:
-        sarvam_key = os.getenv("SARVAM_API_KEY") or os.getenv("SARVAM_AI_API_KEY")
-        if sarvam_key:
-            print(f"[Wiser AI Fallback] Gemini key chains exhausted. Activating Tier 3: Sarvam AI ({FALLBACK_MODEL}) backup...")
-            exec_result = await _execute_sarvam_completion(prompt, temperature=0.0, timeout=90.0)
+        if not result:
+            secondary_client = get_gemini_client("secondary")
+            if secondary_client:
+                print("[Wiser AI Fallback] Primary chain exhausted. Activating secondary backup...")
+                result = await _execute_gemini_models(
+                    secondary_client,
+                    eff_prompt,
+                    temperature=temperature,
+                    timeout=eff_timeout,
+                    key_label="GEMINI_API_KEY_2 (Secondary Backup)",
+                    model_list=models_to_use,
+                    thinking_budget=thinking_budget,
+                    system_prompt=system_prompt,
+                )
+
+        if not result:
+            sarvam_key = os.getenv("SARVAM_API_KEY") or os.getenv("SARVAM_AI_API_KEY")
+            if sarvam_key:
+                print("[Wiser AI Fallback] Primary chains exhausted. Activating fallback engine...")
+                result = await _execute_sarvam_completion(
+                    eff_prompt,
+                    temperature=0.0,
+                    timeout=90.0,
+                    system_prompt=system_prompt,
+                )
+        return result
+
+    exec_result = await _run_tiers(prompt)
 
     if not exec_result:
+        logger.error("Wiser AI request failed across all configured engine tiers.")
         raise RuntimeError(
-            "Wiser AI request failed across all configured LLM providers (GEMINI_API_KEY, GEMINI_API_KEY_2, SARVAM_API_KEY). "
-            "Please check API quotas or network availability."
+            "Wiser AI engine is temporarily unavailable. Please try again in a moment."
         )
 
     response_text = exec_result["text"]
@@ -654,39 +751,48 @@ async def async_generate_json(
         "source": "unavailable",
     })
     model_name = exec_result.get("model", "Wiser AI")
+    parsed = _parse_json_payload(response_text)
 
-    cleaned = clean_markdown_json(response_text)
-    parsed: Optional[Dict[str, Any]] = None
+    # Single lightweight JSON repair pass if malformed or missing required keys
+    if not _is_valid_dict(parsed):
+        preview = (clean_markdown_json(response_text)[:400] if response_text else "EMPTY_RESPONSE")
+        logger.warning("[Wiser AI] Malformed/incomplete JSON from %s; attempting repair pass. Preview=%s", model_name, preview)
+        keys_hint = f" Ensure these top-level keys exist: {', '.join(required_keys)}." if required_keys else ""
+        repair_prompt = (
+            "Return ONLY a valid JSON object with no markdown fences or commentary."
+            f"{keys_hint}\n\nRepair this output into valid JSON:\n{response_text[:10000]}"
+        )
+        repair_result = await _run_tiers(repair_prompt)
+        if repair_result:
+            repaired_parsed = _parse_json_payload(repair_result["text"])
+            if _is_valid_dict(repaired_parsed):
+                parsed = repaired_parsed
+                r_usage = repair_result.get("usage", {})
+                usage = {
+                    "input_tokens": usage.get("input_tokens", 0) + r_usage.get("input_tokens", 0),
+                    "output_tokens": usage.get("output_tokens", 0) + r_usage.get("output_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0) + r_usage.get("total_tokens", 0),
+                    "thoughts_tokens": usage.get("thoughts_tokens", 0) + r_usage.get("thoughts_tokens", 0),
+                    "source": r_usage.get("source", usage.get("source", "wiser")),
+                }
+                model_name = repair_result.get("model", model_name)
 
-    if cleaned:
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError as jde:
-            match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.DOTALL)
-            if match:
-                try:
-                    parsed = json.loads(match.group(1))
-                except Exception:
-                    parsed = None
-
-    if not parsed or not isinstance(parsed, dict):
-        preview = (cleaned[:400] if cleaned else "EMPTY_RESPONSE")
-        print(f"[Wiser AI] JSON parse error on response from {model_name}:\n{preview}")
+    if not _is_valid_dict(parsed):
+        logger.error("[Wiser AI] Invalid JSON after repair pass from %s.", model_name)
         raise ValueError(
-            f"AI provider ({model_name}) returned empty or truncated JSON. "
-            "Please try again or switch model."
+            "Wiser AI returned an incomplete response. Please try again."
         )
 
-    if isinstance(parsed, dict):
-        parsed["_usage"] = {
-            "input_tokens": usage.get("input_tokens", 0),
-            "output_tokens": usage.get("output_tokens", 0),
-            "total_tokens": usage.get("total_tokens", 0),
-            "thoughts_tokens": usage.get("thoughts_tokens", 0),
-            "model": model_name,
-            "source": usage.get("source", "gemini"),
-        }
-        parsed["_ai_model"] = model_name
+    assert parsed is not None
+    parsed["_usage"] = {
+        "input_tokens": usage.get("input_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+        "total_tokens": usage.get("total_tokens", 0),
+        "thoughts_tokens": usage.get("thoughts_tokens", 0),
+        "model": model_name,
+        "source": usage.get("source", "wiser"),
+    }
+    parsed["_ai_model"] = "Wiser AI"
 
     return parsed
 
@@ -696,6 +802,8 @@ def generate_json(
     temperature: float = 0.2,
     timeout: float = 12.0,
     task: str = "parse",
+    system_prompt: Optional[str] = None,
+    required_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Synchronous fallback wrapper that safely executes async_generate_json without deadlocks."""
     try:
@@ -706,6 +814,11 @@ def generate_json(
     if loop and loop.is_running():
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, async_generate_json(prompt, temperature, timeout, task)).result()
+            return pool.submit(
+                asyncio.run,
+                async_generate_json(prompt, temperature, timeout, task, system_prompt, required_keys),
+            ).result()
     else:
-        return asyncio.run(async_generate_json(prompt, temperature, timeout, task))
+        return asyncio.run(
+            async_generate_json(prompt, temperature, timeout, task, system_prompt, required_keys)
+        )
